@@ -1,0 +1,122 @@
+name: Build Android APK
+
+# ريبو البناء العام: الأكشنز هنا مجانية، والكود نفسه في ريبو خاص بيتشيك أوت بالتوكن.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: fozo-code/velto-authenticator
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: src
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Point Gradle at the Flutter SDK
+        run: echo "flutter.sdk=$FLUTTER_ROOT" > android/local.properties
+
+      # التوقيع بمفتاح الإصدار بتاع فيلتو (نفس مفتاح Velto Code).
+      - name: Write the release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -e
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "No keystore secret" >&2
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > android/app/release-keystore.jks
+          {
+            echo "storeFile=release-keystore.jks"
+            echo "storePassword=$KEYSTORE_PASSWORD"
+            echo "keyAlias=$KEY_ALIAS"
+            echo "keyPassword=$KEY_PASSWORD"
+          } > android/key.properties
+          ls -l android/app/release-keystore.jks
+
+      - name: Read app version
+        id: ver
+        run: |
+          VERSION=$(sed -n 's/^version: *//p' pubspec.yaml | cut -d'+' -f1)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - run: flutter pub get
+
+      - run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Build the APKs
+        env:
+          WEB_CLIENT_ID: ${{ vars.WEB_CLIENT_ID }}
+          DESKTOP_CLIENT_ID: ${{ vars.DESKTOP_CLIENT_ID }}
+          DESKTOP_CLIENT_SECRET: ${{ vars.DESKTOP_CLIENT_SECRET }}
+        run: |
+          set -e
+          DEFINES="--dart-define=WEB_CLIENT_ID=${WEB_CLIENT_ID:-} --dart-define=DESKTOP_CLIENT_ID=${DESKTOP_CLIENT_ID:-} --dart-define=DESKTOP_CLIENT_SECRET=${DESKTOP_CLIENT_SECRET:-}"
+          flutter build apk --release $DEFINES
+          flutter build apk --release --split-per-abi $DEFINES
+          ls -l build/app/outputs/flutter-apk/
+
+      - name: Verify the signature and the package id
+        run: |
+          set -e
+          APK=build/app/outputs/flutter-apk/app-release.apk
+          BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -1)
+          "$BUILD_TOOLS/aapt" dump badging "$APK" | head -3
+          "$BUILD_TOOLS/apksigner" verify --print-certs "$APK" | grep -Ei 'SHA-1|SHA-256|DN'
+
+      - name: Name the APKs
+        id: artifact
+        run: |
+          set -e
+          V=${{ steps.ver.outputs.version }}
+          cd build/app/outputs/flutter-apk
+          cp app-release.apk "Velto-Authenticator-$V.apk"
+          cp app-arm64-v8a-release.apk "Velto-Authenticator-$V-arm64.apk"
+          ls -l Velto-Authenticator-*.apk
+          echo "universal=Velto-Authenticator-$V.apk" >> "$GITHUB_OUTPUT"
+          echo "arm64=Velto-Authenticator-$V-arm64.apk" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velto-authenticator-apk
+          path: src/build/app/outputs/flutter-apk/Velto-Authenticator-*.apk
+          if-no-files-found: error
+
+      # النشر في ريبو التحميل العام عشان اللينك ينزل على طول من غير تسجيل دخول.
+      - name: Publish to velto-downloads
+        uses: softprops/action-gh-release@v2
+        with:
+          repository: fozo-code/velto-downloads
+          token: ${{ secrets.VELTO_DOWNLOADS_TOKEN }}
+          tag_name: authenticator-v${{ steps.ver.outputs.version }}
+          name: Velto Authenticator ${{ steps.ver.outputs.version }}
+          files: |
+            src/build/app/outputs/flutter-apk/${{ steps.artifact.outputs.universal }}
+            src/build/app/outputs/flutter-apk/${{ steps.artifact.outputs.arm64 }}

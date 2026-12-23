@@ -1,0 +1,126 @@
+name: Build Windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: fozo-code/velto-authenticator
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: src
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Read app version
+        id: ver
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path pubspec.yaml -Pattern '^version: *(.+)$').Matches[0].Groups[1].Value.Split('+')[0]
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      # الريبو فيه مشروع أندرويد بس، فمشروع ويندوز بيتولّد هنا بنفس نسخة الـFlutter
+      # اللي بتبني، وبعدها بنرجّع الملفات اللي مش المفروض تتغيّر.
+      - name: Generate the Windows runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          flutter create --platforms=windows --project-name velto_authenticator --org com.velto .
+          git checkout -- pubspec.yaml 2>$null
+          if (Test-Path README.md) { git checkout -- README.md 2>$null }
+          if (Test-Path test\widget_test.dart) { Remove-Item test\widget_test.dart -Force }
+          $cpp = 'windows\runner\main.cpp'
+          (Get-Content $cpp -Raw) -replace 'L"velto_authenticator"', 'L"Velto Authenticator"' | Set-Content $cpp -NoNewline -Encoding utf8
+          $rc = 'windows\runner\Runner.rc'
+          $rcText = Get-Content $rc -Raw
+          $rcText = $rcText -replace 'VALUE "ProductName", "velto_authenticator"', 'VALUE "ProductName", "Velto Authenticator"'
+          $rcText = $rcText -replace 'VALUE "FileDescription", "velto_authenticator"', 'VALUE "FileDescription", "Velto Authenticator"'
+          $rcText = $rcText -replace 'VALUE "InternalName", "velto_authenticator"', 'VALUE "InternalName", "Velto Authenticator"'
+          $rcText | Set-Content $rc -NoNewline -Encoding utf8
+          Select-String -Path $cpp -Pattern 'window.Create'
+          git status --porcelain
+
+      - run: flutter pub get
+
+      - run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Build the Windows release
+        env:
+          WEB_CLIENT_ID: ${{ vars.WEB_CLIENT_ID }}
+          DESKTOP_CLIENT_ID: ${{ vars.DESKTOP_CLIENT_ID }}
+          DESKTOP_CLIENT_SECRET: ${{ vars.DESKTOP_CLIENT_SECRET }}
+        shell: pwsh
+        run: |
+          flutter build windows --release --dart-define=WEB_CLIENT_ID=$env:WEB_CLIENT_ID --dart-define=DESKTOP_CLIENT_ID=$env:DESKTOP_CLIENT_ID --dart-define=DESKTOP_CLIENT_SECRET=$env:DESKTOP_CLIENT_SECRET
+
+      - name: Launch it and take a screenshot
+        shell: pwsh
+        run: |
+          $exe = "build\windows\x64\runner\Release\velto_authenticator.exe"
+          if (!(Test-Path $exe)) { throw "missing $exe" }
+          $proc = Start-Process -FilePath (Resolve-Path $exe) -PassThru
+          Start-Sleep -Seconds 20
+          if ($proc.HasExited) { throw "the app exited on launch with code $($proc.ExitCode)" }
+          $proc.Refresh()
+          "alive: pid=$($proc.Id) window='$($proc.MainWindowTitle)' memory=$([math]::Round($proc.WorkingSet64/1MB))MB" |
+            Tee-Object -FilePath launch.log
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $bmp.Save("$PWD\launch-screenshot.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          Stop-Process -Id $proc.Id -Force
+          Get-Item launch-screenshot.png | Select-Object Name, Length
+
+      - name: Package the portable folder
+        id: pack
+        shell: pwsh
+        run: |
+          $rel = "build\windows\x64\runner\Release"
+          foreach ($dll in @('vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll')) {
+            $p = Join-Path $env:SystemRoot "System32\$dll"
+            if (Test-Path $p) { Copy-Item $p $rel -Force }
+          }
+          $name = "Velto-Authenticator-Windows-v${{ steps.ver.outputs.version }}.zip"
+          Compress-Archive -Path "$rel\*" -DestinationPath $name -Force
+          "zip=$name" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Get-Item $name | Select-Object Name, Length
+          (Get-FileHash $name -Algorithm SHA256).Hash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velto-authenticator-windows
+          path: |
+            src/${{ steps.pack.outputs.zip }}
+            src/launch-screenshot.png
+            src/launch.log
+          if-no-files-found: error
+
+      - name: Publish to velto-downloads
+        uses: softprops/action-gh-release@v2
+        with:
+          repository: fozo-code/velto-downloads
+          token: ${{ secrets.VELTO_DOWNLOADS_TOKEN }}
+          tag_name: windows-authenticator-v${{ steps.ver.outputs.version }}
+          name: Velto Authenticator for Windows ${{ steps.ver.outputs.version }}
+          files: src/${{ steps.pack.outputs.zip }}
