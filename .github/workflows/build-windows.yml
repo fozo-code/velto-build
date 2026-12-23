@@ -47,6 +47,11 @@ jobs:
           git checkout -- pubspec.yaml 2>$null
           if (Test-Path README.md) { git checkout -- README.md 2>$null }
           if (Test-Path test\widget_test.dart) { Remove-Item test\widget_test.dart -Force }
+          # أيقونة التطبيق الحقيقية بتتحط مكان أيقونة القالب
+          if (Test-Path assets\branding\app_icon.ico) {
+            Copy-Item assets\branding\app_icon.ico windows\runner\resources\app_icon.ico -Force
+            Write-Host "app icon replaced"
+          }
           $cpp = 'windows\runner\main.cpp'
           (Get-Content $cpp -Raw) -replace 'L"velto_authenticator"', 'L"Velto Authenticator"' | Set-Content $cpp -NoNewline -Encoding utf8
           $rc = 'windows\runner\Runner.rc'
