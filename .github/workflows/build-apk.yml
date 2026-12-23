@@ -61,6 +61,12 @@ jobs:
           } > android/key.properties
           ls -l android/app/release-keystore.jks
 
+      - name: Write the app version into the code
+        run: |
+          VERSION=$(sed -n 's/^version: *//p' pubspec.yaml | cut -d'+' -f1)
+          printf "/// اتعمل أوتوماتيك وقت البناء من pubspec.yaml\nconst String kAppVersion = '%%s';\n" "$VERSION" > lib/version.dart
+          cat lib/version.dart
+
       - name: Read app version
         id: ver
         run: |
